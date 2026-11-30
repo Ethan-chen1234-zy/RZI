@@ -169,10 +169,11 @@ static enum rzi_fuota_reason reason_from_header(enum fuota_hdr_result result)
 	case FUOTA_HDR_PRODUCT:
 		return RZI_FUOTA_REASON_HDR_DEVICE;
 	case FUOTA_HDR_VERSION:
-		return RZI_FUOTA_REASON_HDR_VERSION;
+	case FUOTA_HDR_LENGTH:
+		return RZI_FUOTA_REASON_HDR_INVALID;
 	case FUOTA_HDR_BASE:
 		return RZI_FUOTA_REASON_HDR_BASE;
-	case FUOTA_HDR_LENGTH:
+	case FUOTA_HDR_SIZE:
 		return RZI_FUOTA_REASON_HDR_LENGTH;
 	case FUOTA_HDR_CRC:
 		return RZI_FUOTA_REASON_HDR_CRC;
@@ -878,15 +879,18 @@ static enum fuota_hdr_result verify_stored(const struct flash_area *area, size_t
 	uint8_t raw[FUOTA_HDR_LEN];
 	int rc;
 
-	if (area == NULL || pkg_size <= FUOTA_HDR_LEN) {
-		return FUOTA_HDR_LENGTH;
+	if (area == NULL) {
+		return FUOTA_HDR_IO;
+	}
+	if (pkg_size <= FUOTA_HDR_LEN) {
+		return FUOTA_HDR_SIZE;
 	}
 	rc = hdr_read(0U, raw, sizeof(raw));
 	if (rc != 0) {
 		return FUOTA_HDR_IO;
 	}
 	fuota_hdr_parse(raw, &header);
-	if (header.header_length != FUOTA_HDR_LEN || header.header_length >= pkg_size) {
+	if (header.header_length != FUOTA_HDR_LEN) {
 		return FUOTA_HDR_LENGTH;
 	}
 	memset(&expect, 0, sizeof(expect));
