@@ -117,6 +117,11 @@ struct fuota_round_state {
 	uint8_t mc_mask;
 	bool id_valid;
 	bool image_committed;
+	enum {
+		FULL_WINDOW_OPEN,
+		FULL_WINDOW_CLOSING,
+		FULL_WINDOW_CLOSED,
+	} full_window;
 	bool write_failed;
 	int storage_errno;
 	bool class_valid;
@@ -156,7 +161,6 @@ int rzi_fuota_set_device_code(uint8_t device_code)
 	local_device_code = device_code;
 	return 0;
 }
-static enum fuota_hdr_result last_hdr_result;
 static enum rzi_fuota_reason last_reason;
 
 static enum rzi_fuota_reason reason_from_header(enum fuota_hdr_result result)
@@ -978,6 +982,7 @@ static int install_delta_pkg(size_t pkg_size)
 }
 static void finish_window(void)
 {
+	enum fuota_hdr_result result;
 	bool committed;
 	bool install;
 	bool class_c;
@@ -1014,30 +1019,19 @@ static void finish_window(void)
 		round.finish_wait = false;
 		set_state_locked(RZI_FUOTA_STATE_FAILED);
 		notify_complete(-RZI_ERR_IO);
+		if (install) {
+			round.full_window = FULL_WINDOW_CLOSED;
+		}
 		schedule_keepalive();
 		k_mutex_unlock(&lock);
 		return;
 	}
-	image_ready = true;
+	image_ready = !install;
 	image_size = bytes;
 	last_error = 0;
 	LOG_INF("FUOTA image stored, %u bytes", (unsigned int)bytes);
 	log_image_head();
 	set_state_locked(RZI_FUOTA_STATE_VERIFYING);
-	if (last_hdr_result != FUOTA_HDR_OK) {
-		LOG_WRN("FUOTA header rejected: %d", (int)last_hdr_result);
-		last_reason = reason_from_header(last_hdr_result);
-		erase_area(slot);
-		image_ready = false;
-		last_error = -RZI_ERR_BAD_MESSAGE;
-		slot_session = false;
-		round.finish_wait = false;
-		set_state_locked(RZI_FUOTA_STATE_FAILED);
-		notify_complete(-RZI_ERR_BAD_MESSAGE);
-		schedule_keepalive();
-		k_mutex_unlock(&lock);
-		return;
-	}
 	if (!install) {
 		slot_session = false;
 		round.finish_wait = false;
@@ -1067,6 +1061,25 @@ static void finish_window(void)
 		}
 		return;
 	}
+
+	/* bytes is the logical package length, excluding fragmentation padding. */
+	result = verify_stored(slot, bytes, true);
+	if (result != FUOTA_HDR_OK) {
+		LOG_WRN("FUOTA header rejected: %d", (int)result);
+		last_reason = reason_from_header(result);
+		last_error = -RZI_ERR_BAD_MESSAGE;
+		erase_area(slot);
+		set_state_locked(RZI_FUOTA_STATE_FAILED);
+		notify_complete(-RZI_ERR_BAD_MESSAGE);
+		round.image_committed = false;
+		round.full_window = FULL_WINDOW_CLOSED;
+		slot_session = false;
+		schedule_keepalive();
+		k_mutex_unlock(&lock);
+		return;
+	}
+	round.full_window = FULL_WINDOW_CLOSED;
+	image_ready = true;
 	round.finish_wait = true;
 	round.finish_deadline_ms = k_uptime_get() + (int64_t)FUOTA_FINISH_WAIT_S * 1000;
 	round.hold_class_c_keepalive = class_c;
@@ -1117,7 +1130,6 @@ static uint8_t fuota_session_setup(uint32_t descriptor, uint16_t frag_nb, uint8_
 		return 0x02;
 	}
 	bytes = raw - padding;
-	session_has_header = (descriptor != FUOTA_DESCRIPTOR_HOST);
 	status = fuota_area_for_descriptor(descriptor, &area_id, &upgrade);
 	if (status != 0U) {
 		LOG_WRN("FUOTA descriptor 0x%08x rejected", descriptor);
@@ -1125,7 +1137,8 @@ static uint8_t fuota_session_setup(uint32_t descriptor, uint16_t frag_nb, uint8_
 	}
 
 	k_mutex_lock(&lock, K_FOREVER);
-	if ((round.finish_wait && round.image_committed) || state == RZI_FUOTA_STATE_INSTALLING) {
+	if (round.full_window == FULL_WINDOW_CLOSING || round.finish_wait ||
+	    state == RZI_FUOTA_STATE_INSTALLING) {
 		k_mutex_unlock(&lock);
 		return 0x02;
 	}
@@ -1159,6 +1172,7 @@ static uint8_t fuota_session_setup(uint32_t descriptor, uint16_t frag_nb, uint8_
 	slot = area;
 	session_bytes = bytes;
 	session_span = raw;
+	session_has_header = (descriptor != FUOTA_DESCRIPTOR_HOST);
 	target_upgrade = upgrade;
 	slot_session = true;
 	reconstructed = false;
@@ -1173,6 +1187,7 @@ static uint8_t fuota_session_setup(uint32_t descriptor, uint16_t frag_nb, uint8_
 	round.id_valid = true;
 	round.mc_mask = 0U;
 	round.image_committed = false;
+	round.full_window = FULL_WINDOW_OPEN;
 	round.write_failed = false;
 	round.storage_errno = 0;
 	round.class_valid = false;
@@ -1191,9 +1206,14 @@ static uint8_t fuota_session_setup(uint32_t descriptor, uint16_t frag_nb, uint8_
 static int fuota_store(uint32_t offset, const uint8_t *data, uint32_t size)
 {
 	int rc;
-	uint32_t shift = session_has_header ? FUOTA_HDR_LEN : 0U;
+	uint32_t shift;
 
 	k_mutex_lock(&lock, K_FOREVER);
+	if (round.full_window != FULL_WINDOW_OPEN) {
+		k_mutex_unlock(&lock);
+		return -1;
+	}
+	shift = session_has_header ? FUOTA_HDR_LEN : 0U;
 	if (!slot_session || slot == NULL || data == NULL ||
 	    (uint64_t)offset + size > session_span) {
 		write_failed = true;
@@ -1368,7 +1388,14 @@ static void handle_fuota_event(const struct rzi_lorawan_backend_event *event)
 		break;
 	case RZI_LORAWAN_BACKEND_FUOTA_SESSION_ENDED:
 #if FUOTA_DIRECT_SLOT
+		if (round.full_window != FULL_WINDOW_OPEN) {
+			break;
+		}
 		if (slot_session) {
+			/* Freeze this full package across class restoration and callbacks. */
+			if (target_upgrade) {
+				round.full_window = FULL_WINDOW_CLOSING;
+			}
 			k_mutex_unlock(&lock);
 			finish_window();
 			k_mutex_lock(&lock, K_FOREVER);
@@ -1382,6 +1409,9 @@ static void handle_fuota_event(const struct rzi_lorawan_backend_event *event)
 		break;
 	case RZI_LORAWAN_BACKEND_FUOTA_TRANSFER_DONE:
 #if FUOTA_DIRECT_SLOT
+		if (round.full_window != FULL_WINDOW_OPEN) {
+			break;
+		}
 		if (slot_session) {
 			reconstructed = event->fuota.successful;
 			round.write_failed = write_failed;
@@ -1711,7 +1741,7 @@ static int fuota_on_stopping(void)
 {
 	k_mutex_lock(&lock, K_FOREVER);
 	if (state == RZI_FUOTA_STATE_INSTALLING || state == RZI_FUOTA_STATE_RECEIVING ||
-	    round.finish_wait) {
+	    round.full_window == FULL_WINDOW_CLOSING || round.finish_wait) {
 		k_mutex_unlock(&lock);
 		return -RZI_ERR_BUSY;
 	}
