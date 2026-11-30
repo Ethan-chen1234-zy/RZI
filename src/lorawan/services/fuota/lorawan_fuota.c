@@ -256,8 +256,8 @@ static void set_state_locked(enum rzi_fuota_state next)
 		return;
 	}
 	state = next;
-	atomic_set(&business_blocked, next == RZI_FUOTA_STATE_RECEIVING ||
-					      next == RZI_FUOTA_STATE_INSTALLING);
+	atomic_set(&business_blocked,
+		   next == RZI_FUOTA_STATE_RECEIVING || next == RZI_FUOTA_STATE_INSTALLING);
 #if defined(CONFIG_RZI_POWER)
 	{
 		bool want =
@@ -729,7 +729,8 @@ static int slot_program(uint32_t offset, const uint8_t *data, size_t size)
 			if (end > unit_off + unit) {
 				end = unit_off + unit;
 			}
-			rc = flash_area_write(slot, start, &page_buf[start - unit_off], end - start);
+			rc = flash_area_write(slot, start, &page_buf[start - unit_off],
+					      end - start);
 		}
 #endif
 		if (rc != 0) {
