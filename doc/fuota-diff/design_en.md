@@ -1,11 +1,25 @@
 # FUOTA design and implementation summary (156-169)
 
-Date: 2026-11-26
-Applies to: `feat/fuota-diff` (based on `fuota a70713b`)
+Date: 2026-12-01
+Applies to: `fuota` (`2663070` plus local uncommitted fixes)
 Audience: colleagues who need to understand or merge this change
 Organization: chapters follow the **runtime order**, each tagged with the ticket numbers, and each uses the same four parts: **why / interface and data flow / code location / pitfalls and trade-offs**.
 
 ---
+
+## Current implementation status (2026-12-01)
+
+Applies to fuota@2663070 plus local uncommitted fixes. The new design allows equal and lower target versions through business validation; deltas must match the running base_version.
+
+- Both package types enter FULL_WINDOW_CLOSING under the lock on session end, freezing the round against new Setup, late writes and duplicate completion.
+- finish_window() verifies successful reconstruction/storage, then calls verify_stored(slot, bytes, install) before branching. bytes excludes fragment padding; expected kinds are 0 for full and 1 for delta.
+- Validation failures record a reason and clear the receive area: slot1 for full, the patch area for delta. Rejected deltas do not erase/write slot1. Failure to read the running version rejects a delta with an IO error.
+- Valid deltas restore, write and flush slot1. Failure clears slot1 and records DELTA_APPLY_FAIL. image_ready is set only after the image is in place.
+- Both types use finish_try_apply() → apply_image(true) → MCUboot TEST → reboot hook. Delta has an immediate deadline because its session ended, but waits for control transmissions to become idle. Full retains the status-answer or 30-second deadline policy.
+
+### Remaining new-design work
+
+Delta validation/restoration still starts at session end; an earlier status answer cannot release it. pending_target_version persistence, product reboot permission and random delay remain unimplemented. device_code=0 skips model matching. Full skips the zero base-version check if the running version cannot be read. Delta workspace checks have not moved into the Verifier. MCUboot signature, confirm/revert and final FPort 101 reporting still require end-to-end acceptance.
 
 ## 0. One-page overview
 
@@ -268,6 +282,7 @@ Pitfall: the header should go to storage, but storage is occupied by NVS; using 
 | full reporting | reason code only | task 17 (no ticket) |
 | Host MCU | RAK1 rejected | design pending |
 | `cap_delta` | not set | task 18 |
+| `cap_rollback` | set via `IS_ENABLED(CONFIG_MCUBOOT_BOOTLOADER_MODE_SWAP_SCRATCH)` | upstream 8819106 |
 | FEC rows in storage | not implemented | optional |
 
 ---

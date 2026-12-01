@@ -1,0 +1,83 @@
+"""Host regression of the Service verifier with fake flash and current version.
+Run: python tools/tests/test_fuota_service_verify.py
+"""
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+SOURCE = ROOT / 'src/lorawan/services/fuota'
+service = (SOURCE / 'lorawan_fuota.c').read_text()
+start = service.index('static enum fuota_hdr_result verify_stored(')
+end = service.index('\nstatic int delta_area_read', start)
+verifier = service[start:end]
+
+HARNESS = r'''
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "fuota_header.h"
+#define FUOTA_HDR_LEN FUOTA_HDR_LEN_V1
+struct flash_area { int unused; };
+struct hdr_payload_source { const struct flash_area *area; };
+static unsigned char raw_header[32], payload[4] = {1,2,3,4};
+static unsigned char local_device_code = 3;
+static int version_error;
+static int hdr_read(unsigned off, unsigned char *out, size_t n) {
+    memcpy(out, raw_header + off, n); return 0;
+}
+static int read_current_version(unsigned char out[4]) {
+    memset(out, 0, 4); out[0] = 2; return version_error;
+}
+static int hdr_payload_read(void *ctx, size_t off, void *out, size_t n) {
+    (void)ctx; if(off < 32 || off + n > 36) return -1;
+    memcpy(out, payload + off - 32, n); return 0;
+}
+'''
+CASES = r'''
+static void valid(int delta) {
+    unsigned crc;
+    memset(raw_header, 0, 32);
+    memcpy(raw_header, "@RAK", 4);
+    raw_header[4]=1; raw_header[6]=32; raw_header[8]=3;
+    raw_header[20]=delta; raw_header[21]=delta;
+    raw_header[16]=delta ? 2 : 0; raw_header[24]=4;
+    crc=fuota_crc32_update(0xffffffffU,payload,4)^0xffffffffU;
+    for(int i=0;i<4;i++) raw_header[28+i]=(unsigned char)(crc>>(8*i));
+    version_error=0;
+}
+int main(void) {
+    struct flash_area area;
+    for(int delta=0; delta<=1; delta++) {
+        valid(delta); assert(verify_stored(&area,36,!delta)==FUOTA_HDR_OK);
+        raw_header[4]=2; assert(verify_stored(&area,36,!delta)==FUOTA_HDR_VERSION);
+        valid(delta); raw_header[6]=31; assert(verify_stored(&area,36,!delta)==FUOTA_HDR_LENGTH);
+        valid(delta); raw_header[8]=4; assert(verify_stored(&area,36,!delta)==FUOTA_HDR_PRODUCT);
+        valid(delta); raw_header[24]=5; assert(verify_stored(&area,36,!delta)==FUOTA_HDR_SIZE);
+        valid(delta); raw_header[28]^=1; assert(verify_stored(&area,36,!delta)==FUOTA_HDR_CRC);
+        valid(delta); raw_header[16]=9; assert(verify_stored(&area,36,!delta)==FUOTA_HDR_BASE);
+        valid(delta); raw_header[20]=!delta; assert(verify_stored(&area,36,!delta)==FUOTA_HDR_KIND);
+    }
+    valid(1); version_error=-1; assert(verify_stored(&area,36,0)==FUOTA_HDR_IO);
+    puts("Service verifier: full/delta positive and negative cases passed");
+}
+'''
+
+def test_service_verifier():
+    # Pin the destructive-operation gate and freeze before dropping the lock.
+    finish = service[service.index('static void finish_window('):service.index('static uint8_t fuota_area_for_descriptor(')]
+    assert finish.index('verify_stored(slot, bytes, install)') < finish.index('if (!install)') < finish.index('install_delta_pkg(bytes)')
+    event = service[service.index('case RZI_LORAWAN_BACKEND_FUOTA_SESSION_ENDED:'):]
+    freeze = event[:event.index('finish_window();')]
+    assert 'if (target_upgrade)' not in freeze
+    assert freeze.index('FULL_WINDOW_CLOSING') < freeze.index('k_mutex_unlock')
+    compiler = ROOT.parent / 'build/host-toolchain/w64devkit/bin/gcc.exe'
+    with tempfile.TemporaryDirectory() as tmp:
+        c = Path(tmp) / 'service_verify.c'
+        exe = Path(tmp) / 'service_verify.exe'
+        c.write_text(HARNESS + verifier + CASES)
+        subprocess.run([str(compiler), '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', str(SOURCE), str(c), str(SOURCE / 'fuota_header.c'), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+
+if __name__ == '__main__':
+    test_service_verifier()

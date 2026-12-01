@@ -1,10 +1,22 @@
 # FUOTA Usage Guide (build / sign / package / diff / verify / flash)
 
-Date: 2026-11-26
-Applies to: `feat/fuota-diff` (based on `fuota a70713b`)
+Date: 2026-12-01
+Applies to: `fuota` (`2663070` plus local uncommitted fixes)
 Environment: Windows + west workspace (run the commands below from the west workspace root; the repository lives in `RZI/`)
 
 ---
+
+## Software validation (2026-12-01)
+
+- Business-header host regression passed for valid full/delta packages, invalid format/model/kind/baseline/length/CRC and failure to read the running delta version.
+- Installer host regression passed: 4-byte full copy and 171840-byte delta restoration, compared byte for byte.
+- A temporary harness extracted finish_try_apply() and simulated time, control traffic and apply. Readiness, status/deadline release, busy retry, exactly one apply and failure state passed. It did not execute real MCUboot TEST and was not retained as a permanent regression script.
+- Complete Service concurrency, actual slot1 erase/write and TEST counts, and device reboot remain pending. Docker west manifest import failure blocked native_sim.
+- Packaging: 7 of 8 tests passed. Signature round-trip stopped at imgtool keygen; the fallback .venv points to a missing Python executable. Signature round-trip was not revalidated.
+
+From the workspace root, run `python -B RZI/tools/tests/test_fuota_service_verify.py` for validation regression. It uses build/host-toolchain/w64devkit/bin/gcc.exe. Installer inputs are in build/fuota-key-check/, with source at tests/lorawan/fuota_install/host/main.c.
+
+See Current implementation status in design_en.md for runtime behavior and remaining work.
 
 ## 0. One-time setup
 
@@ -65,6 +77,8 @@ CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION="1.2.0+3"
 - The private key lives only in the controlled signing environment or on the build machine and must never enter the repository;
 - the version has four fields, 0-255, and must match `--version` passed to `pack_image`;
 - the slot size must match the board: RAK3372-F uses `0x34000`.
+
+> The sample **application version** comes from `samples/lorawan/fuota/VERSION` (currently `0.2.0.0`) and is used only for the boot report; the **MCUboot signing version** is still set by `CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION` (default `0.0.0+0`). Align both for a release, otherwise the reported version and the image version differ.
 
 When the build machine cannot hold the private key, sign directly in the signing environment:
 

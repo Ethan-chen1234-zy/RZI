@@ -1,10 +1,22 @@
 # FUOTA 使用指南（构建 / 签名 / 打包 / 差分 / 验证 / 上板）
 
-日期：2026-11-26  
-适用：`feat/fuota-diff`（基线 `fuota a70713b`）  
+日期：2026-12-01
+适用：`fuota`（基线 `2663070`，含本地未提交修复）
 环境：Windows + west 工作区（以下命令在 west 工作区根目录执行，仓库位于 `RZI/`）
 
 ---
+
+## 本轮软件验证（2026-12-01）
+
+- 已通过业务头主机回归，覆盖全量/差分合法包、格式、机型、包型、基线、载荷长度、CRC 错误及差分版本读取失败。
+- 已通过安装层主机回归，全量复制 4 字节，差分还原 171840 字节并逐字节比对目标。
+- 临时测试提取当前 finish_try_apply()，模拟时间、控制应答和安装入口，已验证未就绪阻止安装、状态/期限放行、发送忙时重试、重复触发只调用一次和失败状态。该测试未调用真实 MCUboot TEST，未保存为长期回归脚本。
+- 完整 Service 并发、真实 slot1 擦写次数、TEST 次数及设备重启待验证。native_sim 被 Docker west manifest 导入错误阻塞。
+- 出包测试 8 项中 7 项通过；签名往返用例停在 imgtool keygen；备用 .venv 指向失效的 Python 路径，本轮未完成重新验签。
+
+工作区根目录运行 `python -B RZI/tools/tests/test_fuota_service_verify.py` 可重跑校验回归。脚本使用 build/host-toolchain/w64devkit/bin/gcc.exe。安装回归输入位于 build/fuota-key-check/，源码位于 tests/lorawan/fuota_install/host/main.c。
+
+实现顺序及未完成项见 design_cn.md 的“当前实现状态”。
 
 ## 0. 一次性准备
 
@@ -65,6 +77,8 @@ CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION="1.2.0+3"
 - 私钥只在受控签名环境或构建机，不能进仓库；
 - 版本四段 0–255，必须与 `pack_image` 的 `--version` 一致；
 - 槽参数与板级一致：RAK3372-F 是 `0x34000`。
+
+> 样例的**应用版本**来自 `samples/lorawan/fuota/VERSION`（当前 `0.2.0.0`），只用于开机上报；**MCUboot 签名版本**仍由 `CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION` 决定（默认 `0.0.0+0`）。发布时要把两者对齐，否则上报版本与镜像版本不一致。
 
 构建机不能持有私钥时，在签名环境直接用 imgtool：
 

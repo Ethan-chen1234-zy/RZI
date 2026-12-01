@@ -1,11 +1,25 @@
 # FUOTA 设计与实现汇总（156–169）
 
-日期：2026-11-26
-适用：`feat/fuota-diff`（基线 `fuota a70713b`）
+日期：2026-12-01
+适用：`fuota`（基线 `2663070`，含本地未提交修复）
 读者：需要理解或 merge 这套改动的同事
 组织方式：按**运行顺序**分章，每章标注对应任务号，并固定四段：**为什么 / 接口与数据流 / 代码位置 / 坑与取舍**。
 
 ---
+
+## 当前实现状态（2026-12-01）
+
+对应 `fuota@2663070` 加本地未提交修复。按 new 设计，允许同版本和低版本通过业务校验；差分仍须匹配当前运行镜像的 base_version。
+
+- 会话结束时，两种包均在锁内进入 FULL_WINDOW_CLOSING，固定本轮数据，阻止新 Setup、迟到写入和重复收尾。
+- finish_window() 确认重组与写入成功后，调用 verify_stored(slot, bytes, install)，再按全量/差分分流。bytes 排除分片 padding；全量期望包型 0，差分期望包型 1。
+- 校验失败记录原因并清理接收区。全量清理 slot1，差分清理补丁区；被拒绝的差分不会进入 slot1 擦写。差分读不到当前版本时返回 IO 错误。
+- 差分校验通过后才还原并写入、flush slot1；失败清理 slot1 并记录 DELTA_APPLY_FAIL。完整镜像就位后才设置 image_ready。
+- 两种包共用 finish_try_apply() → apply_image(true) → MCUboot TEST → reboot hook。差分此时会话已经结束，期限设为当前时刻，仍等待控制应答发送空闲。全量保留状态应答或 30 秒期限策略。
+
+### 尚未完成的 new 设计项
+
+差分仍在会话结束后才校验和还原，状态应答先完成时不能提前放行。pending_target_version 持久化、产品重启许可、随机重启延时尚未实现。本机 device_code=0 时跳过机型匹配；全量在当前版本读取失败时跳过 base_version=0 检查；差分工作区预检尚未前置到 Verifier。MCUboot 验签、confirm/回滚和 FPort 101 最终结果仍待端到端验收。
 
 ## 0. 一页总览
 
@@ -268,6 +282,7 @@ IDLE --入网--> PRECONFIG --首片--> RECEIVING --收齐--> VERIFYING
 | 完整上报 | 只有原因码 | 任务 17（无票） |
 | Host MCU | RAK1 拒绝 | 设计待定 |
 | `cap_delta` | 未置位 | 任务 18 |
+| `cap_rollback` | 已置位（`IS_ENABLED(CONFIG_MCUBOOT_BOOTLOADER_MODE_SWAP_SCRATCH)`） | 上游 8819106 |
 | FEC 落 storage | 未实现 | 可选 |
 
 ---

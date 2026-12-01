@@ -779,7 +779,7 @@ static void finish_try_apply(void)
 {
 	int rc;
 
-	if (!round.finish_wait || !round.image_committed || !target_upgrade) {
+	if (!round.finish_wait || !round.image_committed) {
 		return;
 	}
 	if (!round.status_done && k_uptime_get() < round.finish_deadline_ms) {
@@ -900,6 +900,9 @@ static enum fuota_hdr_result verify_stored(const struct flash_area *area, size_t
 	source.area = area;
 	if (read_current_version(expect.current_version) == 0) {
 		expect.have_version = true;
+	} else if (!upgrade) {
+		/* A delta must never bypass its baseline check on a read failure. */
+		return FUOTA_HDR_IO;
 	}
 	return fuota_hdr_verify(raw, &expect, hdr_payload_read, &source);
 }
@@ -1023,51 +1026,19 @@ static void finish_window(void)
 		round.finish_wait = false;
 		set_state_locked(RZI_FUOTA_STATE_FAILED);
 		notify_complete(-RZI_ERR_IO);
-		if (install) {
-			round.full_window = FULL_WINDOW_CLOSED;
-		}
+		round.full_window = FULL_WINDOW_CLOSED;
 		schedule_keepalive();
 		k_mutex_unlock(&lock);
 		return;
 	}
-	image_ready = !install;
+	image_ready = false;
 	image_size = bytes;
 	last_error = 0;
 	LOG_INF("FUOTA image stored, %u bytes", (unsigned int)bytes);
 	log_image_head();
 	set_state_locked(RZI_FUOTA_STATE_VERIFYING);
-	if (!install) {
-		slot_session = false;
-		round.finish_wait = false;
-		k_mutex_unlock(&lock);
-		rc = install_delta_pkg(bytes);
-		if (rc == 0) {
-			rc = rzi_err_from_errno(boot_request_upgrade(BOOT_UPGRADE_TEST));
-		}
-		k_mutex_lock(&lock, K_FOREVER);
-		if (rc != 0) {
-			last_error = rc;
-			last_reason = RZI_FUOTA_REASON_DELTA_APPLY_FAIL;
-			erase_partition(PARTITION_ID(slot1_partition));
-			image_ready = false;
-			set_state_locked(RZI_FUOTA_STATE_FAILED);
-			notify_complete(rc);
-			schedule_keepalive();
-			k_mutex_unlock(&lock);
-			return;
-		}
-		set_state_locked(RZI_FUOTA_STATE_INSTALLING);
-		notify_complete(0);
-		k_mutex_unlock(&lock);
-		LOG_INF("FUOTA delta installed, rebooting");
-		if (ops != NULL && ops->reboot != NULL) {
-			(void)ops->reboot();
-		}
-		return;
-	}
-
 	/* bytes is the logical package length, excluding fragmentation padding. */
-	result = verify_stored(slot, bytes, true);
+	result = verify_stored(slot, bytes, install);
 	if (result != FUOTA_HDR_OK) {
 		LOG_WRN("FUOTA header rejected: %d", (int)result);
 		last_reason = reason_from_header(result);
@@ -1082,10 +1053,35 @@ static void finish_window(void)
 		k_mutex_unlock(&lock);
 		return;
 	}
+
+	if (!install) {
+		slot_session = false;
+		round.finish_wait = false;
+		k_mutex_unlock(&lock);
+		rc = install_delta_pkg(bytes);
+		k_mutex_lock(&lock, K_FOREVER);
+		if (rc != 0) {
+			round.full_window = FULL_WINDOW_CLOSED;
+			last_error = rc;
+			last_reason = RZI_FUOTA_REASON_DELTA_APPLY_FAIL;
+			erase_partition(PARTITION_ID(slot1_partition));
+			image_ready = false;
+			set_state_locked(RZI_FUOTA_STATE_FAILED);
+			notify_complete(rc);
+			schedule_keepalive();
+			k_mutex_unlock(&lock);
+			return;
+		}
+	}
+
 	round.full_window = FULL_WINDOW_CLOSED;
 	image_ready = true;
 	round.finish_wait = true;
-	round.finish_deadline_ms = k_uptime_get() + (int64_t)FUOTA_FINISH_WAIT_S * 1000;
+	/* Delta reaches this point after SESSION_ENDED, which releases the gate. */
+	round.finish_deadline_ms = k_uptime_get();
+	if (install) {
+		round.finish_deadline_ms += (int64_t)FUOTA_FINISH_WAIT_S * 1000;
+	}
 	round.hold_class_c_keepalive = class_c;
 	/* COMPLETE callbacks run unlocked and may race with the next Setup. */
 	set_state_locked(RZI_FUOTA_STATE_INSTALLING);
@@ -1396,10 +1392,8 @@ static void handle_fuota_event(const struct rzi_lorawan_backend_event *event)
 			break;
 		}
 		if (slot_session) {
-			/* Freeze this full package across class restoration and callbacks. */
-			if (target_upgrade) {
-				round.full_window = FULL_WINDOW_CLOSING;
-			}
+			/* Freeze either package across class restoration, verification and install. */
+			round.full_window = FULL_WINDOW_CLOSING;
 			k_mutex_unlock(&lock);
 			finish_window();
 			k_mutex_lock(&lock, K_FOREVER);
@@ -1646,7 +1640,8 @@ static int apply_image(bool claimed)
 		return -RZI_ERR_BUSY;
 	}
 #if FUOTA_DIRECT_SLOT
-	if (!claimed && (round.finish_wait || control_tx_running())) {
+	if (!claimed && (round.finish_wait || control_tx_running() ||
+			 (slot != NULL && !target_upgrade))) {
 		k_mutex_unlock(&lock);
 		return -RZI_ERR_BUSY;
 	}
@@ -1665,13 +1660,6 @@ static int apply_image(bool claimed)
 	int rc;
 
 #if FUOTA_DIRECT_SLOT
-	if (slot != NULL && !target_upgrade) {
-		k_mutex_lock(&lock, K_FOREVER);
-		last_error = -RZI_ERR_NOT_SUPPORTED;
-		set_state_locked(RZI_FUOTA_STATE_FAILED);
-		k_mutex_unlock(&lock);
-		return -RZI_ERR_NOT_SUPPORTED;
-	}
 	rc = slot != NULL ? rzi_err_from_errno(boot_request_upgrade(BOOT_UPGRADE_TEST))
 			  : copy_image_to_slot();
 #else
